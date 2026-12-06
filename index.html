@@ -486,7 +486,7 @@ input[type=number] { -moz-appearance: textfield; }
             <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg></button>
         </div>
         <div class="toast hidden" id="scanToast"></div>
-        <p class="hint">Nutrition facts come from <a href="https://world.openfoodfacts.org" target="_blank" rel="noopener">Open Food Facts</a>, a crowd-sourced database, so check numbers against the label. <b>Live</b> scans with the camera (needs the page opened from an https website). <b>Photo</b> reads a barcode from a picture you take or pick, and works anywhere.</p>
+        <p class="hint">Nutrition facts come from <a href="https://world.openfoodfacts.org" target="_blank" rel="noopener">Open Food Facts</a>, a crowd-sourced database, so check numbers against the label. <b>Live</b> scans with the camera (needs the page opened from an https website); hold the barcode level inside the white box, about 15 cm (6 in) away. <b>Photo</b> reads a barcode from a picture you take or pick, and works anywhere.</p>
       </section>
 
       <section class="card result-card" id="resultCard">
@@ -1257,7 +1257,7 @@ async function getDetector() {
   const hints = new Map();
   hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.EAN_8, ZXing.BarcodeFormat.UPC_A, ZXing.BarcodeFormat.UPC_E, ZXing.BarcodeFormat.CODE_128]);
   hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-  return { kind: 'zxing', det: new ZXing.BrowserMultiFormatReader(hints) };
+  return { kind: 'zxing', hints, det: new ZXing.BrowserMultiFormatReader(hints) };
 }
 function showView(which) {
   $('vfPlaceholder').classList.toggle('hidden', which !== 'placeholder');
@@ -1276,25 +1276,16 @@ async function startCamera() {
   try {
     stopCamera();
     // ask for the camera first (straight from the tap), then load the barcode reader
-    camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 } }, audio: false });
+    // Full HD: thin barcode bars need pixels. (The old 1280-wide request often came back as 640×480 on iPhone.)
+    camStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false,
+    });
+    await tuneCamera(camStream.getVideoTracks()[0]);
     const reader = await getDetector();
     video.srcObject = camStream; await video.play();
     showView('video');
     $('startCam').classList.add('hidden'); $('stopCam').classList.remove('hidden');
-    if (reader.kind === 'native') {
-      const tick = async () => {
-        if (!camStream) return;
-        try {
-          const codes = await reader.det.detect(video);
-          if (codes.length) { onCode(codes[0].rawValue); return; }
-        } catch (_) {}
-        scanLoop = setTimeout(tick, 180);
-      };
-      tick();
-    } else {
-      reader.det.decodeFromStream(camStream, video, (result) => { if (result) onCode(result.getText()); });
-      zxingControls = reader.det;
-    }
+    scanLive(reader);
   } catch (err) {
     console.error(err); stopCamera();
     let msg;
@@ -1310,6 +1301,72 @@ async function startCamera() {
     toast(t, msg, true, 0);
   }
 }
+// Continuous autofocus, and a little zoom where the camera supports it, so the barcode can be held
+// at a distance the lens can focus at (newer iPhones can't focus closer than ~15 cm on the main lens).
+async function tuneCamera(track) {
+  const caps = track?.getCapabilities?.() || {};
+  const adv = {};
+  if (caps.focusMode?.includes('continuous')) adv.focusMode = 'continuous';
+  if (caps.zoom && caps.zoom.max >= 1.5) adv.zoom = Math.min(2, caps.zoom.max);
+  if (Object.keys(adv).length) { try { await track.applyConstraints({ advanced: [adv] }); } catch (_) {} }
+}
+
+// The part of the video frame that is inside the on-screen box (accounts for the preview being cropped to fit).
+function reticleRegion() {
+  const vw = video.videoWidth, vh = video.videoHeight, box = $('viewfinder').getBoundingClientRect();
+  const r = $('reticle').getBoundingClientRect();
+  const scale = Math.max(box.width / vw, box.height / vh);          // object-fit: cover
+  const offX = (vw * scale - box.width) / 2, offY = (vh * scale - box.height) / 2;
+  // a generous band around the box: people rarely line the code up exactly
+  const padX = r.width * 0.12, padY = r.height * 0.6;
+  let x = (r.left - box.left - padX + offX) / scale, y = (r.top - box.top - padY + offY) / scale;
+  let w = (r.width + 2 * padX) / scale, h = (r.height + 2 * padY) / scale;
+  x = Math.max(0, x); y = Math.max(0, y); w = Math.min(vw - x, w); h = Math.min(vh - y, h);
+  return { x, y, w, h };
+}
+
+// Live scanning loop: grab a frame ~8 times a second, crop to the box, and decode it.
+// Every third try uses the whole frame in case the barcode isn't in the box.
+// A code is accepted once it has been read twice in a row, which filters out misreads from blurry frames.
+function scanLive(reader) {
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  let n = 0, last = null;
+  let zx = null;
+  if (reader.kind === 'zxing') {
+    zx = new ZXing.MultiFormatReader();
+    zx.setHints(reader.hints);
+  }
+  const accept = code => {
+    if (code && code === last) { onCode(code); return true; }
+    last = code; return false;
+  };
+  const tick = async () => {
+    if (!camStream) return;
+    if (video.readyState >= 2 && video.videoWidth) {
+      try {
+        if (reader.kind === 'native') {
+          const codes = await reader.det.detect(video);
+          if (codes.length && accept(codes[0].rawValue)) return;
+        } else {
+          const full = n++ % 3 === 2;
+          const reg = full ? { x: 0, y: 0, w: video.videoWidth, h: video.videoHeight } : reticleRegion();
+          const k = Math.min(1, 1280 / reg.w);                 // keep detail, but cap the work per frame
+          canvas.width = Math.round(reg.w * k); canvas.height = Math.round(reg.h * k);
+          ctx.drawImage(video, reg.x, reg.y, reg.w, reg.h, 0, 0, canvas.width, canvas.height);
+          try {
+            const bmp = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.HTMLCanvasElementLuminanceSource(canvas)));
+            const res = zx.decode(bmp);
+            if (accept(res.getText())) return;
+          } catch (_) { /* nothing found in this frame */ } finally { zx.reset(); }
+        }
+      } catch (_) {}
+    }
+    scanLoop = setTimeout(tick, 120);
+  };
+  tick();
+}
+
 function stopCamera() {
   clearTimeout(scanLoop); scanLoop = null;
   if (zxingControls) { try { zxingControls.reset(); } catch (_) {} zxingControls = null; }
